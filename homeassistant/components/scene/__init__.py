@@ -45,6 +45,7 @@ def async_get_scene_config_lock(hass: HomeAssistant) -> asyncio.Lock:
         lock = hass.data[DATA_CONFIG_LOCK] = asyncio.Lock()
     return lock
 
+
 _DEPRECATED_ATTR_TRANSITION = DeprecatedConstantEnum(
     SceneServiceArgument.TRANSITION, "2028.2.0"
 )

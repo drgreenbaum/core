@@ -1,6 +1,7 @@
 """Allow users to set and activate scenes."""
 
 from collections.abc import Mapping, ValuesView
+from functools import partial
 import logging
 import os
 from typing import Any, NamedTuple, cast, override
@@ -331,49 +332,56 @@ async def async_setup_platform(
         cv.make_entity_service_schema({}),
     )
 
-    async def learn_service(call: ServiceCall) -> ServiceResponse:
-        """Store the current state of a scene's entities in the scene."""
-        scenes: list[HomeAssistantScene] = []
-        for entity_id in await async_extract_entity_ids(call):
-            scene = platform.entities.get(entity_id)
-            if not isinstance(scene, HomeAssistantScene):
-                raise ServiceValidationError(
-                    translation_domain=SCENE_DOMAIN,
-                    translation_key="entity_not_scene",
-                    translation_placeholders={"entity_id": entity_id},
-                )
-            scenes.append(scene)
-
-        response: dict[str, Any] = {}
-        stored = [scene for scene in scenes if not scene.from_service]
-        if stored:
-            response.update(await _async_learn_stored_scenes(hass, stored))
-
-        for scene in scenes:
-            if not scene.from_service:
-                continue
-            states: dict[str, State] = {}
-            skipped: list[str] = []
-            for entity_id, previous in scene.scene_config.states.items():
-                if (current := _learnable_state(hass, entity_id)) is None:
-                    states[entity_id] = previous
-                    skipped.append(entity_id)
-                    continue
-                states[entity_id] = State(entity_id, current.state, current.attributes)
-            scene.scene_config = scene.scene_config._replace(states=states)
-            response[scene.entity_id] = {"skipped_entities": skipped}
-
-        return {"scenes": response} if call.return_response else None
-
     # pylint: disable-next=home-assistant-action-registered-outside-services-module
     async_register_admin_service(
         hass,
         SCENE_DOMAIN,
         SceneService.LEARN,
-        learn_service,
+        partial(_async_learn_service, hass, platform),
         cv.make_entity_service_schema({}),
         supports_response=SupportsResponse.OPTIONAL,
     )
+
+
+async def _async_learn_service(
+    hass: HomeAssistant, platform: EntityPlatform, call: ServiceCall
+) -> ServiceResponse:
+    """Store the current state of a scene's entities in the scene."""
+    scenes: list[HomeAssistantScene] = []
+    for entity_id in await async_extract_entity_ids(call):
+        scene = platform.entities.get(entity_id)
+        if not isinstance(scene, HomeAssistantScene):
+            raise ServiceValidationError(
+                translation_domain=SCENE_DOMAIN,
+                translation_key="entity_not_scene",
+                translation_placeholders={"entity_id": entity_id},
+            )
+        scenes.append(scene)
+
+    response: dict[str, Any] = {}
+    if stored := [scene for scene in scenes if not scene.from_service]:
+        response.update(await _async_learn_stored_scenes(hass, stored))
+    for scene in scenes:
+        if scene.from_service:
+            response[scene.entity_id] = _learn_dynamic_scene(hass, scene)
+
+    return {"scenes": response} if call.return_response else None
+
+
+def _learn_dynamic_scene(
+    hass: HomeAssistant, scene: HomeAssistantScene
+) -> dict[str, list[str]]:
+    """Store current states in a scene created with scene.create."""
+    states: dict[str, State] = {}
+    skipped: list[str] = []
+    for entity_id, previous in scene.scene_config.states.items():
+        if (current := _learnable_state(hass, entity_id)) is None:
+            states[entity_id] = previous
+            skipped.append(entity_id)
+            continue
+        states[entity_id] = State(entity_id, current.state, current.attributes)
+    scene.scene_config = scene.scene_config._replace(states=states)
+    return {"skipped_entities": skipped}
 
 
 def _learnable_state(hass: HomeAssistant, entity_id: str) -> State | None:
