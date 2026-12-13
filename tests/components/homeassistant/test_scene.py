@@ -1,10 +1,14 @@
 """Test Home Assistant scenes."""
 
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import probatio
 import pytest
 from pytest_homeassistant.common import (
+    MockUser,
     async_capture_events,
     async_mock_service,
     patch_yaml_files,
@@ -14,14 +18,19 @@ import yaml
 from homeassistant import config
 from homeassistant.components.homeassistant import scene as ha_scene
 from homeassistant.components.homeassistant.scene import EVENT_SCENE_RELOADED
+from homeassistant.components.light import ColorMode
 from homeassistant.components.scene import (
     SceneEntityStateAttribute,
     SceneService,
     SceneServiceArgument,
 )
-from homeassistant.const import STATE_UNKNOWN
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import (
+    HomeAssistantError,
+    ServiceValidationError,
+    Unauthorized,
+)
 from homeassistant.setup import async_setup_component
 
 
@@ -554,3 +563,305 @@ def test_validator_invalid_state() -> None:
         probatio.Invalid, match="State for light.test should be a string"
     ):
         ha_scene.STATES_SCHEMA({"light.test": 5})
+
+
+LEARN_SCENES = [
+    {
+        "id": "1001",
+        "name": "Evening",
+        "entities": {
+            "light.ceiling": {"state": "on", "brightness": 50},
+            "light.window": {"state": "off"},
+        },
+        "metadata": {"light.window": {"entity_only": True}},
+    },
+    {
+        "id": "1002",
+        "name": "Cleaning",
+        "entities": {"light.ceiling": {"state": "on", "brightness": 255}},
+    },
+]
+
+
+async def _async_setup_learn_scenes(hass: HomeAssistant) -> list[dict[str, Any]]:
+    """Set up two stored scenes and return a copy of their configuration file."""
+    stored = deepcopy(LEARN_SCENES)
+    assert await async_setup_component(hass, "scene", {"scene": deepcopy(stored)})
+    await hass.async_block_till_done()
+    return stored
+
+
+async def test_learn_service_stored_scene(hass: HomeAssistant) -> None:
+    """Test learning writes current states to the scene configuration file."""
+    stored = await _async_setup_learn_scenes(hass)
+    reloaded = async_capture_events(hass, EVENT_SCENE_RELOADED)
+    await hass.services.async_call(
+        "scene",
+        SceneService.CREATE,
+        {
+            SceneServiceArgument.SCENE_ID: "dynamic",
+            SceneServiceArgument.ENTITIES: {"light.ceiling": "off"},
+        },
+        blocking=True,
+    )
+    hass.states.async_set(
+        "light.ceiling",
+        "on",
+        {
+            "brightness": 120,
+            "color_mode": ColorMode.HS,
+            "hs_color": (345, 75),
+            "friendly_name": "Ceiling",
+        },
+    )
+    hass.states.async_set("light.window", "on")
+
+    with (
+        patch(
+            "homeassistant.components.homeassistant.scene._read_scene_config",
+            return_value=stored,
+        ),
+        patch(
+            "homeassistant.components.homeassistant.scene._write_scene_config"
+        ) as mock_write,
+    ):
+        response = await hass.services.async_call(
+            "scene",
+            SceneService.LEARN,
+            {"entity_id": "scene.evening"},
+            blocking=True,
+            return_response=True,
+        )
+
+    assert response == {"scenes": {"scene.evening": {"skipped_entities": []}}}
+    mock_write.assert_called_once()
+    _, written = mock_write.call_args.args
+    assert written[0] == {
+        "id": "1001",
+        "name": "Evening",
+        "entities": {
+            "light.ceiling": {
+                "brightness": 120,
+                "color_mode": "hs",
+                "hs_color": [345, 75],
+                "friendly_name": "Ceiling",
+                "state": "on",
+            },
+            "light.window": {"state": "on"},
+        },
+        "metadata": {"light.window": {"entity_only": True}},
+    }
+    # The other scene in the file is left untouched.
+    assert written[1] == LEARN_SCENES[1]
+    # Yaml can represent what was written.
+    yaml.safe_dump(written)
+
+    # The scene entity uses the learned states without a reload, so
+    # dynamically created scenes survive.
+    assert not reloaded
+    assert hass.states.get("scene.dynamic") is not None
+    hass.states.async_set("light.ceiling", "off")
+    turn_on_calls = async_mock_service(hass, "light", "turn_on")
+    await hass.services.async_call(
+        "scene", "turn_on", {"entity_id": "scene.evening"}, blocking=True
+    )
+    assert any(
+        call.data.get("entity_id") == "light.ceiling"
+        and call.data.get("brightness") == 120
+        for call in turn_on_calls
+    )
+
+
+@pytest.mark.parametrize("state", [STATE_UNAVAILABLE, STATE_UNKNOWN, None])
+async def test_learn_service_keeps_unavailable_entities(
+    hass: HomeAssistant, state: str | None
+) -> None:
+    """Test entities that are not available keep their previous target state."""
+    stored = await _async_setup_learn_scenes(hass)
+    hass.states.async_set("light.ceiling", "on", {"brightness": 10})
+    if state is not None:
+        hass.states.async_set("light.window", state)
+
+    with (
+        patch(
+            "homeassistant.components.homeassistant.scene._read_scene_config",
+            return_value=stored,
+        ),
+        patch(
+            "homeassistant.components.homeassistant.scene._write_scene_config"
+        ) as mock_write,
+    ):
+        response = await hass.services.async_call(
+            "scene",
+            SceneService.LEARN,
+            {"entity_id": "scene.evening"},
+            blocking=True,
+            return_response=True,
+        )
+
+    assert response == {
+        "scenes": {"scene.evening": {"skipped_entities": ["light.window"]}}
+    }
+    _, written = mock_write.call_args.args
+    assert written[0]["entities"] == {
+        "light.ceiling": {"brightness": 10, "state": "on"},
+        "light.window": {"state": "off"},
+    }
+
+
+async def test_learn_service_multiple_scenes(hass: HomeAssistant) -> None:
+    """Test learning several scenes writes the file once."""
+    stored = await _async_setup_learn_scenes(hass)
+    hass.states.async_set("light.ceiling", "on", {"brightness": 77})
+    hass.states.async_set("light.window", "off")
+
+    with (
+        patch(
+            "homeassistant.components.homeassistant.scene._read_scene_config",
+            return_value=stored,
+        ),
+        patch(
+            "homeassistant.components.homeassistant.scene._write_scene_config"
+        ) as mock_write,
+    ):
+        await hass.services.async_call(
+            "scene",
+            SceneService.LEARN,
+            {"entity_id": ["scene.evening", "scene.cleaning"]},
+            blocking=True,
+        )
+
+    mock_write.assert_called_once()
+    _, written = mock_write.call_args.args
+    for item in written:
+        assert item["entities"]["light.ceiling"] == {"brightness": 77, "state": "on"}
+
+
+async def test_learn_service_dynamic_scene(hass: HomeAssistant) -> None:
+    """Test learning a scene created with scene.create stays in memory."""
+    assert await async_setup_component(hass, "scene", {"scene": {}})
+    await hass.async_block_till_done()
+    hass.states.async_set("light.my_light", "on", {"brightness": 10})
+    await hass.services.async_call(
+        "scene",
+        SceneService.CREATE,
+        {
+            SceneServiceArgument.SCENE_ID: "hallo",
+            SceneServiceArgument.SNAPSHOT_ENTITIES: ["light.my_light"],
+            SceneServiceArgument.ENTITIES: {"light.gone": "on"},
+        },
+        blocking=True,
+    )
+    hass.states.async_set("light.my_light", "on", {"brightness": 200})
+
+    with patch(
+        "homeassistant.components.homeassistant.scene._write_scene_config"
+    ) as mock_write:
+        response = await hass.services.async_call(
+            "scene",
+            SceneService.LEARN,
+            {"entity_id": "scene.hallo"},
+            blocking=True,
+            return_response=True,
+        )
+
+    mock_write.assert_not_called()
+    assert response == {"scenes": {"scene.hallo": {"skipped_entities": ["light.gone"]}}}
+
+    hass.states.async_set("light.my_light", "off")
+    turn_on_calls = async_mock_service(hass, "light", "turn_on")
+    await hass.services.async_call(
+        "scene", "turn_on", {"entity_id": "scene.hallo"}, blocking=True
+    )
+    assert any(
+        call.data.get("entity_id") == "light.my_light"
+        and call.data.get("brightness") == 200
+        for call in turn_on_calls
+    )
+
+
+async def test_learn_service_scene_not_in_scene_config(hass: HomeAssistant) -> None:
+    """Test scenes missing from the scene configuration file are rejected."""
+    stored = await _async_setup_learn_scenes(hass)
+    # The second scene is defined somewhere else, for example in a package.
+    stored.pop(1)
+
+    with (
+        patch(
+            "homeassistant.components.homeassistant.scene._read_scene_config",
+            return_value=stored,
+        ),
+        patch(
+            "homeassistant.components.homeassistant.scene._write_scene_config"
+        ) as mock_write,
+        pytest.raises(ServiceValidationError) as err,
+    ):
+        await hass.services.async_call(
+            "scene",
+            SceneService.LEARN,
+            {"entity_id": ["scene.evening", "scene.cleaning"]},
+            blocking=True,
+        )
+
+    assert err.value.translation_key == "entity_not_in_scene_config"
+    # Nothing is written when one of the scenes cannot be learned.
+    mock_write.assert_not_called()
+
+
+async def test_learn_service_scene_without_id(hass: HomeAssistant) -> None:
+    """Test scenes without an ID cannot be learned."""
+    assert await async_setup_component(
+        hass, "scene", {"scene": {"name": "No id", "entities": {"light.a": "on"}}}
+    )
+    await hass.async_block_till_done()
+
+    with (
+        patch(
+            "homeassistant.components.homeassistant.scene._read_scene_config",
+            return_value=[],
+        ),
+        pytest.raises(ServiceValidationError) as err,
+    ):
+        await hass.services.async_call(
+            "scene", SceneService.LEARN, {"entity_id": "scene.no_id"}, blocking=True
+        )
+    assert err.value.translation_key == "entity_not_in_scene_config"
+
+
+async def test_learn_service_not_a_scene(hass: HomeAssistant) -> None:
+    """Test learning an entity that is not a Home Assistant scene."""
+    await _async_setup_learn_scenes(hass)
+
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(
+            "scene",
+            SceneService.LEARN,
+            {"entity_id": "scene.does_not_exist"},
+            blocking=True,
+        )
+    assert err.value.translation_key == "entity_not_scene"
+
+
+async def test_learn_service_requires_admin(
+    hass: HomeAssistant, hass_read_only_user: MockUser
+) -> None:
+    """Test learning a scene requires an admin user."""
+    await _async_setup_learn_scenes(hass)
+
+    with pytest.raises(Unauthorized):
+        await hass.services.async_call(
+            "scene",
+            SceneService.LEARN,
+            {"entity_id": "scene.evening"},
+            blocking=True,
+            context=Context(user_id=hass_read_only_user.id),
+        )
+
+
+async def test_read_write_scene_config(hass: HomeAssistant, tmp_path: Path) -> None:
+    """Test reading and writing the scene configuration file."""
+    path = str(tmp_path / "scenes.yaml")
+    assert ha_scene._read_scene_config(path) == []
+
+    ha_scene._write_scene_config(path, deepcopy(LEARN_SCENES))
+    assert ha_scene._read_scene_config(path) == LEARN_SCENES

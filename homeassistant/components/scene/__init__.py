@@ -1,5 +1,6 @@
 """Allow users to set and activate scenes."""
 
+import asyncio
 from functools import partial
 import importlib
 import logging
@@ -9,7 +10,7 @@ import probatio
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PLATFORM
-from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN, HomeAssistant
+from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers.deprecation import (
     DeprecatedConstantEnum,
@@ -21,6 +22,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     DATA_COMPONENT,
+    DATA_CONFIG_LOCK,
     DOMAIN,
     SceneEntityStateAttribute,
     SceneService,
@@ -30,6 +32,18 @@ from .entity import BaseScene, Scene
 from .services import async_setup_services
 
 STATES: Final = "states"
+
+
+@callback
+def async_get_scene_config_lock(hass: HomeAssistant) -> asyncio.Lock:
+    """Return the lock that serializes writes to the scene configuration file.
+
+    Shared by the scene config API and the scene.learn action, so neither
+    overwrites a change the other is writing.
+    """
+    if (lock := hass.data.get(DATA_CONFIG_LOCK)) is None:
+        lock = hass.data[DATA_CONFIG_LOCK] = asyncio.Lock()
+    return lock
 
 _DEPRECATED_ATTR_TRANSITION = DeprecatedConstantEnum(
     SceneServiceArgument.TRANSITION, "2028.2.0"

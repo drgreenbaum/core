@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping, ValuesView
 import logging
+import os
 from typing import Any, NamedTuple, cast, override
 
 import probatio
@@ -14,6 +15,7 @@ from homeassistant.components.scene import (
     SceneEntityStateAttribute,
     SceneService,
     SceneServiceArgument,
+    async_get_scene_config_lock,
 )
 from homeassistant.const import (
     ATTR_STATE,
@@ -24,11 +26,21 @@ from homeassistant.const import (
     CONF_PLATFORM,
     STATE_OFF,
     STATE_ON,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
 )
-from homeassistant.core import HomeAssistant, ServiceCall, State, callback
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    State,
+    SupportsResponse,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv, entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback, EntityPlatform
+from homeassistant.helpers.json import json_bytes
 from homeassistant.helpers.service import (
     async_extract_entity_ids,
     async_register_admin_service,
@@ -36,6 +48,9 @@ from homeassistant.helpers.service import (
 from homeassistant.helpers.state import ReproduceStateOption, async_reproduce_state
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 from homeassistant.loader import async_get_integration
+from homeassistant.util.file import write_utf8_file_atomic
+from homeassistant.util.json import json_loads
+from homeassistant.util.yaml import dump, load_yaml
 
 from .const import DOMAIN
 
@@ -315,6 +330,140 @@ async def async_setup_platform(
         delete_service,
         cv.make_entity_service_schema({}),
     )
+
+    async def learn_service(call: ServiceCall) -> ServiceResponse:
+        """Store the current state of a scene's entities in the scene."""
+        scenes: list[HomeAssistantScene] = []
+        for entity_id in await async_extract_entity_ids(call):
+            scene = platform.entities.get(entity_id)
+            if not isinstance(scene, HomeAssistantScene):
+                raise ServiceValidationError(
+                    translation_domain=SCENE_DOMAIN,
+                    translation_key="entity_not_scene",
+                    translation_placeholders={"entity_id": entity_id},
+                )
+            scenes.append(scene)
+
+        response: dict[str, Any] = {}
+        stored = [scene for scene in scenes if not scene.from_service]
+        if stored:
+            response.update(await _async_learn_stored_scenes(hass, stored))
+
+        for scene in scenes:
+            if not scene.from_service:
+                continue
+            states: dict[str, State] = {}
+            skipped: list[str] = []
+            for entity_id, previous in scene.scene_config.states.items():
+                if (current := _learnable_state(hass, entity_id)) is None:
+                    states[entity_id] = previous
+                    skipped.append(entity_id)
+                    continue
+                states[entity_id] = State(entity_id, current.state, current.attributes)
+            scene.scene_config = scene.scene_config._replace(states=states)
+            response[scene.entity_id] = {"skipped_entities": skipped}
+
+        return {"scenes": response} if call.return_response else None
+
+    # pylint: disable-next=home-assistant-action-registered-outside-services-module
+    async_register_admin_service(
+        hass,
+        SCENE_DOMAIN,
+        SceneService.LEARN,
+        learn_service,
+        cv.make_entity_service_schema({}),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
+
+def _learnable_state(hass: HomeAssistant, entity_id: str) -> State | None:
+    """Return the current state of an entity, if it can be stored in a scene."""
+    if (state := hass.states.get(entity_id)) is None or state.state in (
+        STATE_UNAVAILABLE,
+        STATE_UNKNOWN,
+    ):
+        return None
+    return state
+
+
+def _scene_entity_config(state: State) -> dict[str, Any]:
+    """Return the scene configuration of a state, as the scene editor stores it."""
+    # Attributes may hold enums and tuples; round-trip through JSON so the
+    # result contains only types that can be written to YAML.
+    attributes = cast(dict[str, Any], json_loads(json_bytes(dict(state.attributes))))
+    return {**attributes, ATTR_STATE: state.state}
+
+
+def _read_scene_config(path: str) -> list[dict[str, Any]]:
+    """Read the scene configuration file."""
+    if not os.path.isfile(path):
+        return []
+    return cast(list[dict[str, Any]], load_yaml(path) or [])
+
+
+def _write_scene_config(path: str, data: list[dict[str, Any]]) -> None:
+    """Write the scene configuration file."""
+    # Dump before opening the file, so a failing dump does not truncate it.
+    contents = dump(data)
+    write_utf8_file_atomic(path, contents)
+
+
+async def _async_learn_stored_scenes(
+    hass: HomeAssistant, scenes: list[HomeAssistantScene]
+) -> dict[str, Any]:
+    """Store current states in scenes defined in the scene configuration file.
+
+    Either all scenes are updated, or none: every scene is looked up before
+    the file is written.
+    """
+    path = hass.config.path(conf_util.SCENE_CONFIG_PATH)
+    response: dict[str, Any] = {}
+
+    async with async_get_scene_config_lock(hass):
+        data = await hass.async_add_executor_job(_read_scene_config, path)
+        by_id = {
+            str(item[CONF_ID]): item
+            for item in data
+            if isinstance(item, dict) and CONF_ID in item
+        }
+
+        items: list[tuple[HomeAssistantScene, dict[str, Any]]] = []
+        for scene in scenes:
+            if scene.unique_id is None or (item := by_id.get(scene.unique_id)) is None:
+                raise ServiceValidationError(
+                    translation_domain=SCENE_DOMAIN,
+                    translation_key="entity_not_in_scene_config",
+                    translation_placeholders={
+                        "entity_id": scene.entity_id,
+                        "path": conf_util.SCENE_CONFIG_PATH,
+                    },
+                )
+            items.append((scene, item))
+
+        new_states: dict[str, dict[str, State]] = {}
+        for scene, item in items:
+            entities = item.get(CONF_ENTITIES) or {}
+            skipped: list[str] = []
+            for entity_id in list(entities):
+                if (current := _learnable_state(hass, str(entity_id))) is None:
+                    skipped.append(str(entity_id))
+                    continue
+                entities[entity_id] = _scene_entity_config(current)
+            item[CONF_ENTITIES] = entities
+            new_states[scene.entity_id] = _convert_states(entities)
+            response[scene.entity_id] = {"skipped_entities": skipped}
+
+        await hass.async_add_executor_job(_write_scene_config, path, data)
+
+    # Update the scene entities in place instead of reloading every scene,
+    # which would also remove the scenes created with scene.create.
+    for scene, _ in items:
+        scene.scene_config = scene.scene_config._replace(
+            states=new_states[scene.entity_id]
+        )
+        scene.async_write_ha_state()
+
+    return response
 
 
 def _process_scenes_config(

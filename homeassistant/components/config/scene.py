@@ -9,6 +9,7 @@ from homeassistant.components.scene import (
     DOMAIN as SCENE_DOMAIN,
     PLATFORM_SCHEMA as SCENE_PLATFORM_SCHEMA,
     SceneService,
+    async_get_scene_config_lock,
 )
 from homeassistant.config import SCENE_CONFIG_PATH
 from homeassistant.const import CONF_ID, CONF_PLATFORM
@@ -49,16 +50,17 @@ def async_setup(hass: HomeAssistant) -> bool:
 
         ent_reg.async_remove(entity_id)
 
-    hass.http.register_view(
-        EditSceneConfigView(
-            SCENE_DOMAIN,
-            "config",
-            SCENE_CONFIG_PATH,
-            cv.string,
-            data_schema=SCENE_SCHEMA,
-            post_write_hook=hook,
-        )
+    view = EditSceneConfigView(
+        SCENE_DOMAIN,
+        "config",
+        SCENE_CONFIG_PATH,
+        cv.string,
+        data_schema=SCENE_SCHEMA,
+        post_write_hook=hook,
     )
+    # Share the lock with the scene.learn action, which writes the same file.
+    view.mutation_lock = async_get_scene_config_lock(hass)
+    hass.http.register_view(view)
     return True
 
 

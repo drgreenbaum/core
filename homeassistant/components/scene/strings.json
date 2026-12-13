@@ -3,6 +3,9 @@
     "entity_not_dynamically_created": {
       "message": "The scene {entity_id} is not created with action `scene.create`."
     },
+    "entity_not_in_scene_config": {
+      "message": "The scene {entity_id} is not stored in {path}, so its states cannot be learned. Scenes defined elsewhere in the YAML configuration must be edited there."
+    },
     "entity_not_scene": {
       "message": "{entity_id} is not a valid entity ID of a scene."
     }
@@ -43,6 +46,10 @@
     "delete": {
       "description": "Deletes a dynamically created scene.",
       "name": "Delete scene"
+    },
+    "learn": {
+      "description": "Stores the current state of the entities in a scene as the scene's new target states. Entities that are unavailable keep their previous target state.",
+      "name": "Learn scene"
     },
     "reload": {
       "description": "Reloads the scenes from the YAML-configuration.",

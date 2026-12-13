@@ -6,12 +6,15 @@ from typing import TYPE_CHECKING, Final
 from homeassistant.util.hass_dict import HassKey
 
 if TYPE_CHECKING:
+    import asyncio
+
     from homeassistant.helpers.entity_component import EntityComponent
 
     from .entity import BaseScene
 
 DOMAIN: Final = "scene"
 DATA_COMPONENT: HassKey[EntityComponent[BaseScene]] = HassKey(DOMAIN)
+DATA_CONFIG_LOCK: HassKey[asyncio.Lock] = HassKey(f"{DOMAIN}_config_lock")
 
 
 class SceneEntityStateAttribute(StrEnum):
@@ -27,6 +30,7 @@ class SceneService(StrEnum):
     APPLY = "apply"
     CREATE = "create"
     DELETE = "delete"
+    LEARN = "learn"
     RELOAD = "reload"
     TURN_ON = "turn_on"
 
