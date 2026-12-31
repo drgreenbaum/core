@@ -28,6 +28,7 @@ class SceneService(StrEnum):
     APPLY = "apply"
     CREATE = "create"
     DELETE = "delete"
+    LEARN = "learn"
     RELOAD = "reload"
     TURN_ON = "turn_on"
 

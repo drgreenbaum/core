@@ -59,3 +59,9 @@ delete:
     entity:
       - integration: homeassistant
         domain: scene
+
+learn:
+  target:
+    entity:
+      - integration: homeassistant
+        domain: scene

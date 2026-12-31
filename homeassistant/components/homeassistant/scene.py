@@ -1,6 +1,7 @@
 """Allow users to set and activate scenes."""
 
 from collections.abc import Mapping, ValuesView
+from functools import partial
 import logging
 from typing import Any, NamedTuple, cast, override
 
@@ -14,6 +15,7 @@ from homeassistant.components.scene import (
     SceneEntityStateAttribute,
     SceneService,
     SceneServiceArgument,
+    async_get_config_editor,
 )
 from homeassistant.const import (
     ATTR_STATE,
@@ -24,11 +26,22 @@ from homeassistant.const import (
     CONF_PLATFORM,
     STATE_OFF,
     STATE_ON,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
 )
-from homeassistant.core import HomeAssistant, ServiceCall, State, callback
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    State,
+    SupportsResponse,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv, entity_platform
+from homeassistant.helpers.config_editor import config_hash
 from homeassistant.helpers.entity_platform import AddEntitiesCallback, EntityPlatform
+from homeassistant.helpers.json import json_bytes
 from homeassistant.helpers.service import (
     async_extract_entity_ids,
     async_register_admin_service,
@@ -36,6 +49,7 @@ from homeassistant.helpers.service import (
 from homeassistant.helpers.state import ReproduceStateOption, async_reproduce_state
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 from homeassistant.loader import async_get_integration
+from homeassistant.util.json import json_loads_object
 
 from .const import DOMAIN
 
@@ -315,6 +329,78 @@ async def async_setup_platform(
         delete_service,
         cv.make_entity_service_schema({}),
     )
+
+    # pylint: disable-next=home-assistant-action-registered-outside-services-module
+    async_register_admin_service(
+        hass,
+        SCENE_DOMAIN,
+        SceneService.LEARN,
+        partial(_async_learn_service, hass, platform),
+        cv.make_entity_service_schema({}),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
+
+async def _async_learn_service(
+    hass: HomeAssistant, platform: EntityPlatform, call: ServiceCall
+) -> ServiceResponse:
+    """Store the current states of the entities in a scene in the scene."""
+    editor = async_get_config_editor(hass)
+    stored: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    # Look up every scene first, so nothing is saved if one can't be learned.
+    for entity_id in await async_extract_entity_ids(call):
+        scene = platform.entities.get(entity_id)
+        if not isinstance(scene, HomeAssistantScene):
+            raise ServiceValidationError(
+                translation_domain=SCENE_DOMAIN,
+                translation_key="entity_not_scene",
+                translation_placeholders={"entity_id": entity_id},
+            )
+        if (
+            scene.from_service
+            or scene.unique_id is None
+            or (config := await editor.async_get(scene.unique_id)) is None
+        ):
+            raise ServiceValidationError(
+                translation_domain=SCENE_DOMAIN,
+                translation_key="entity_not_editable",
+                translation_placeholders={"entity_id": entity_id},
+            )
+        stored[entity_id] = (scene.unique_id, config)
+
+    # Read all states before saving, as each save reloads the scenes.
+    response: dict[str, Any] = {}
+    learned: list[tuple[str, dict[str, Any], str]] = []
+    for entity_id, (key, config) in stored.items():
+        entities, skipped = _learn_entities(hass, config.get(CONF_ENTITIES) or {})
+        learned.append((key, {**config, CONF_ENTITIES: entities}, config_hash(config)))
+        response[entity_id] = {"skipped_entities": skipped}
+
+    for key, config, expected_hash in learned:
+        await (await editor.async_save(key, config, expected_hash=expected_hash))
+
+    return {"scenes": response} if call.return_response else None
+
+
+def _learn_entities(
+    hass: HomeAssistant, entities: dict[str, Any]
+) -> tuple[dict[str, Any], list[str]]:
+    """Return the entities with their current states, and those left unchanged."""
+    learned = dict(entities)
+    skipped: list[str] = []
+    for entity_id in entities:
+        state = hass.states.get(entity_id)
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            skipped.append(entity_id)
+            continue
+        # Same format as the scene editor. Attributes can hold enums and tuples,
+        # so round-trip through JSON to get types that can be written to YAML.
+        learned[entity_id] = {
+            **json_loads_object(json_bytes(dict(state.attributes))),
+            ATTR_STATE: state.state,
+        }
+    return learned, skipped
 
 
 def _process_scenes_config(
